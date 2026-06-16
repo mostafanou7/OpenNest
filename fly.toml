@@ -1,0 +1,43 @@
+# Fly.io config for opennest_web.
+# Builds from the repo-root Dockerfile (compiles the native C++ engines + publishes the .NET app).
+#
+# First-time setup:
+#   fly launch --no-deploy --copy-config --name opennest-web   # or run `fly apps create opennest-web`
+#   fly deploy
+#
+# Pick the region closest to you with `fly platform regions`.
+
+app = "opennest-web"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Nesting requests are CPU-heavy and run one-at-a-time per engine (see the
+  # SemaphoreSlim gates in Program.cs), so keep at least one machine warm to
+  # avoid cold-start latency on the native solvers. Set min_machines_running = 0
+  # to scale to zero and save cost if cold starts are acceptable.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "requests"
+    # The solvers are single-flight per engine; don't pile requests onto one machine.
+    soft_limit = 4
+    hard_limit = 8
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/api/health"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  # Native nesting is compute-bound. Bump cpus/memory if large SVGs time out.
+  size = "shared-cpu-2x"
+  memory = "2gb"

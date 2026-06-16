@@ -13,8 +13,13 @@ namespace OpenNestConsole
     {
         public static List<double[]> ReadRings(string path)
         {
-            var rings = new List<double[]>();
             string text = File.ReadAllText(path);
+            return ReadRingsFromText(text);
+        }
+
+        public static List<double[]> ReadRingsFromText(string text)
+        {
+            var rings = new List<double[]>();
             const string key = "points=\"";
             int pos = 0;
             while ((pos = text.IndexOf(key, pos)) >= 0)

@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>opennest_web</AssemblyName>
+    <RootNamespace>OpenNestWeb</RootNamespace>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\opennest_console\NestFlatten.cs" Link="OpenNestConsole\NestFlatten.cs" />
+    <Compile Include="..\opennest_console\SvgPolylineReader.cs" Link="OpenNestConsole\SvgPolylineReader.cs" />
+    <Compile Include="..\opennest_console\SvgWriter.cs" Link="OpenNestConsole\SvgWriter.cs" />
+    <Compile Include="..\opennest_2\nest_lib\NfpNestWrapper\NfpNestWrapper.cs" Link="Wrappers\NfpNestWrapper.cs" />
+    <Compile Include="..\opennest_2\nest_lib\NestPhysicsWrapper\NestPhysicsWrapper.cs" Link="Wrappers\NestPhysicsWrapper.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildProjectDirectory)/../opennest_2/nest_physics.dll" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_2/nest_physics.dll')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nest_physics.dll" />
+    <None Include="$(MSBuildProjectDirectory)/../opennest_2/nfp_nest.dll" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_2/nfp_nest.dll')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nfp_nest.dll" />
+    <None Include="$(MSBuildProjectDirectory)/../nest_physics_cpp/build/Release/nest_physics.dll" Condition="Exists('$(MSBuildProjectDirectory)/../nest_physics_cpp/build/Release/nest_physics.dll')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nest_physics.dll" />
+    <None Include="$(MSBuildProjectDirectory)/../opennest_cpp/build/Release/nfp_nest.dll" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_cpp/build/Release/nfp_nest.dll')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nfp_nest.dll" />
+    <None Include="$(MSBuildProjectDirectory)/../nest_physics_cpp/build/nest_physics.so" Condition="Exists('$(MSBuildProjectDirectory)/../nest_physics_cpp/build/nest_physics.so')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nest_physics.so" />
+    <None Include="$(MSBuildProjectDirectory)/../opennest_cpp/build/nfp_nest.so" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_cpp/build/nfp_nest.so')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nfp_nest.so" />
+    <None Include="$(MSBuildProjectDirectory)/../nest_physics_cpp/build-linux/nest_physics.so" Condition="Exists('$(MSBuildProjectDirectory)/../nest_physics_cpp/build-linux/nest_physics.so')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nest_physics.so" />
+    <None Include="$(MSBuildProjectDirectory)/../opennest_cpp/build-linux/nfp_nest.so" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_cpp/build-linux/nfp_nest.so')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nfp_nest.so" />
+    <None Include="$(MSBuildProjectDirectory)/../nest_physics_cpp/build/nest_physics.dylib" Condition="Exists('$(MSBuildProjectDirectory)/../nest_physics_cpp/build/nest_physics.dylib')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nest_physics.dylib" />
+    <None Include="$(MSBuildProjectDirectory)/../opennest_cpp/build/nfp_nest.dylib" Condition="Exists('$(MSBuildProjectDirectory)/../opennest_cpp/build/nfp_nest.dylib')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="nfp_nest.dylib" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,77 @@
+name: Deploy OpenNest Web to AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: AWS region
+        required: true
+        default: us-east-1
+      stack_name:
+        description: CloudFormation stack name
+        required: true
+        default: opennest-web
+      repository_name:
+        description: ECR repository name
+        required: true
+        default: opennest-web
+      image_tag:
+        description: Container image tag
+        required: true
+        default: latest
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ inputs.region }}
+
+      - name: Ensure ECR repository
+        run: |
+          aws ecr describe-repositories --repository-names "${{ inputs.repository_name }}" \
+            || aws ecr create-repository --repository-name "${{ inputs.repository_name }}"
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ inputs.repository_name }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          docker build --platform linux/amd64 -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" .
+          docker push "$REGISTRY/$REPOSITORY:$IMAGE_TAG"
+
+      - name: Deploy CloudFormation
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ inputs.repository_name }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          aws cloudformation deploy \
+            --stack-name "${{ inputs.stack_name }}" \
+            --template-file deploy/aws/ecs-fargate.yml \
+            --capabilities CAPABILITY_IAM \
+            --parameter-overrides \
+              ServiceName=opennest-web \
+              ContainerImage="$REGISTRY/$REPOSITORY:$IMAGE_TAG"
+
+      - name: Print URL
+        run: |
+          aws cloudformation describe-stacks \
+            --stack-name "${{ inputs.stack_name }}" \
+            --query "Stacks[0].Outputs" \
+            --output table

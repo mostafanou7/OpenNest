@@ -18,6 +18,12 @@ namespace OpenNestConsole
         public static void Write(string path, IEnumerable<NestFlatten.Placement> placements,
                                  double sheetW, double sheetH, int nSheets, double gap = 40.0)
         {
+            File.WriteAllText(path, ToSvg(placements, sheetW, sheetH, nSheets, gap));
+        }
+
+        public static string ToSvg(IEnumerable<NestFlatten.Placement> placements,
+                                   double sheetW, double sheetH, int nSheets, double gap = 40.0)
+        {
             if (nSheets < 1) nSheets = 1;
             double totalW = nSheets * sheetW + (nSheets - 1) * gap;
             double unplacedTop = sheetH + gap;
@@ -65,7 +71,7 @@ namespace OpenNestConsole
             }
 
             sb.Append("</svg>\n");
-            File.WriteAllText(path, sb.ToString());
+            return sb.ToString();
         }
     }
 }

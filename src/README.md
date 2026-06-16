@@ -1,8 +1,8 @@
 # `src/` — source layout
 
 Three projects: one C# Grasshopper plugin and two native C++ nesting engines it calls through
-P/Invoke. Everything builds from source, **cross‑platform** — Windows (x64) and macOS
-(universal: Intel `x86_64` + Apple Silicon `arm64`). Both engines are self‑contained (no external
+P/Invoke. Everything builds from source, **cross‑platform** — Windows (x64), Linux (x64 container/server),
+and macOS (universal: Intel `x86_64` + Apple Silicon `arm64`). Both engines are self‑contained (no external
 dependencies — Clipper2 and a minimal Boost.Polygon subset are vendored in `opennest_cpp`).
 
 | Folder | What it does | Output |
@@ -21,6 +21,16 @@ Each engine is a standalone CMake project; a top‑level `CMakeLists.txt` superb
 cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
+
+**Linux (x64, for Docker/AWS):**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+```
+
+This emits `src/opennest_cpp/build/nfp_nest.so` and
+`src/nest_physics_cpp/build/nest_physics.so`.
 
 **macOS (universal Intel + Apple Silicon):**
 

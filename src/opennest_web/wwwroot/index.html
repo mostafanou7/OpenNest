@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenNest Web</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">OpenNest</p>
+        <h1>Nesting workbench</h1>
+      </div>
+      <div class="status" id="status">Idle</div>
+    </header>
+
+    <section class="workspace">
+      <aside class="panel controls">
+        <label class="dropzone" id="dropzone">
+          <input id="fileInput" type="file" accept=".svg,image/svg+xml">
+          <span class="drop-title">SVG file</span>
+          <span class="drop-name" id="fileName">No file selected</span>
+        </label>
+
+        <div class="field">
+          <span class="label">Engine</span>
+          <div class="segmented" role="radiogroup" aria-label="Engine">
+            <label><input type="radio" name="engine" value="collision" checked><span>Collision</span></label>
+            <label><input type="radio" name="engine" value="nfp"><span>NFP</span></label>
+          </div>
+        </div>
+
+        <div class="grid two">
+          <label class="field">
+            <span class="label">Sheet width</span>
+            <input id="sheetWidth" type="number" min="1" step="1" value="510">
+          </label>
+          <label class="field">
+            <span class="label">Sheet height</span>
+            <input id="sheetHeight" type="number" min="1" step="1" value="635">
+          </label>
+        </div>
+
+        <div class="grid two">
+          <label class="field">
+            <span class="label">Budget</span>
+            <input id="budget" type="number" min="1" step="100" value="2000">
+          </label>
+          <label class="field">
+            <span class="label">Max sheets</span>
+            <input id="maxSheets" type="number" min="1" max="100" step="1" value="6">
+          </label>
+        </div>
+
+        <div class="grid two">
+          <label class="field">
+            <span class="label">Rotations</span>
+            <input id="rotations" type="number" min="1" max="360" step="1" value="4">
+          </label>
+          <label class="field">
+            <span class="label">Spacing</span>
+            <input id="spacing" type="number" min="0" step="0.1" value="0">
+          </label>
+        </div>
+
+        <label class="checkline">
+          <input id="skipFirst" type="checkbox" checked>
+          <span>Skip first polyline</span>
+        </label>
+
+        <details class="advanced">
+          <summary>Advanced</summary>
+
+          <div class="grid two">
+            <label class="field">
+              <span class="label">Seed</span>
+              <input id="seed" type="number" min="0" max="100000" step="1" value="100">
+            </label>
+            <label class="field">
+              <span class="label">Time sec</span>
+              <input id="timeBudgetSecs" type="number" min="0" step="0.5" value="0">
+            </label>
+          </div>
+
+          <div class="engine-options" data-engine-options="collision">
+            <div class="grid two">
+              <label class="field">
+                <span class="label">Starts</span>
+                <input id="collisionStarts" type="number" min="1" max="64" step="1" value="1">
+              </label>
+              <label class="field">
+                <span class="label">Poles</span>
+                <input id="collisionPoleMax" type="number" min="0" max="64" step="1" value="0">
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="label">Compact</span>
+              <select id="collisionCompact">
+                <option value="0">Off</option>
+                <option value="1" selected>Bottom-left</option>
+                <option value="2">Multi</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span class="label">Fit</span>
+              <select id="collisionFitMode">
+                <option value="0" selected>All parts, fewest sheets</option>
+                <option value="1">One sheet, max fill</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="engine-options" data-engine-options="nfp" hidden>
+            <label class="field">
+              <span class="label">Placement</span>
+              <select id="nfpPlacementType">
+                <option value="0">Box</option>
+                <option value="1" selected>Gravity</option>
+                <option value="2">Squeeze</option>
+              </select>
+            </label>
+
+            <div class="grid two">
+              <label class="field">
+                <span class="label">Mutation</span>
+                <input id="nfpMutationRate" type="number" min="0" max="100" step="1" value="10">
+              </label>
+              <label class="field">
+                <span class="label">Population</span>
+                <input id="nfpPopulationSize" type="number" min="1" step="1" value="10">
+              </label>
+            </div>
+
+            <div class="grid two">
+              <label class="field">
+                <span class="label">Generations</span>
+                <input id="nfpGenerations" type="number" min="1" step="1" value="10">
+              </label>
+              <label class="field">
+                <span class="label">Mode</span>
+                <select id="nfpMode">
+                  <option value="0">Faithful</option>
+                  <option value="1" selected>Default</option>
+                  <option value="2">Turbo</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid two">
+              <label class="field">
+                <span class="label">Edge samples</span>
+                <input id="nfpEdgeSamples" type="number" min="-1" step="1" value="-1">
+              </label>
+              <label class="field">
+                <span class="label">Compaction</span>
+                <input id="nfpCompactionPasses" type="number" min="-1" step="1" value="0">
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="label">Curve tolerance</span>
+              <input id="nfpCurveTolerance" type="number" min="0.0001" step="0.01" value="0.72">
+            </label>
+
+            <label class="checkline">
+              <input id="nfpUseParallel" type="checkbox" checked>
+              <span>Parallel population</span>
+            </label>
+            <label class="checkline">
+              <input id="nfpTryAllRotations" type="checkbox">
+              <span>Try all rotations</span>
+            </label>
+            <label class="checkline">
+              <input id="nfpExactNfp" type="checkbox">
+              <span>Exact NFP</span>
+            </label>
+          </div>
+        </details>
+
+        <button id="runButton" class="primary" type="button">
+          <span class="button-icon">▶</span>
+          <span>Nest SVG</span>
+        </button>
+
+        <div class="downloads">
+          <button id="downloadSvg" type="button" disabled>
+            <span class="button-icon">↓</span>
+            <span>SVG</span>
+          </button>
+          <button id="downloadJson" type="button" disabled>
+            <span class="button-icon">{} </span>
+            <span>JSON</span>
+          </button>
+        </div>
+
+        <div id="message" class="message" hidden></div>
+      </aside>
+
+      <section class="viewer">
+        <div class="preview-grid">
+          <article class="preview">
+            <div class="preview-head">
+              <h2>Input</h2>
+              <span id="inputMeta">-</span>
+            </div>
+            <iframe id="inputFrame" title="Input SVG preview"></iframe>
+          </article>
+
+          <article class="preview">
+            <div class="preview-head">
+              <h2>Nested result</h2>
+              <span id="resultMeta">-</span>
+            </div>
+            <iframe id="resultFrame" title="Nested SVG preview"></iframe>
+          </article>
+        </div>
+
+        <div class="metrics" id="metrics">
+          <div><span>Parts</span><strong>-</strong></div>
+          <div><span>Placed</span><strong>-</strong></div>
+          <div><span>Sheets</span><strong>-</strong></div>
+          <div><span>Utilization</span><strong>-</strong></div>
+          <div><span>Elapsed</span><strong>-</strong></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

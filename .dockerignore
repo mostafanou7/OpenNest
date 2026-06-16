@@ -1,0 +1,14 @@
+.git
+.vs
+build
+**/bin
+**/obj
+**/build
+**/*.user
+**/*.suo
+**/*.log
+site
+_gh2probe
+_svg2png
+_probe*
+grasshopper_plugin/**/*.yak
