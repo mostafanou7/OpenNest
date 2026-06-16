@@ -4,6 +4,7 @@ build
 **/bin
 **/obj
 **/build
+**/build-linux
 **/*.user
 **/*.suo
 **/*.log
