@@ -31,6 +31,9 @@ typedef struct NpParams {
     int       fit_mode;            // 0 = place ALL parts on the fewest sheets (default); 1 = ONE sheet, MAX FILL
                                    //     (cap to a single sheet; multi-start keeps the run with the most parts on
                                    //      it; parts that don't fit are reported unplaced for the host to lay outside)
+    int       part_order;          // 0 = solver picks order (internal largest-first; the proven default);
+                                   //     1 = PRESERVE the host's part feed order (host drives the "Order" option:
+                                   //     Input / Smallest / Longest / Widest / Random). Outputs stay in input order.
 } NpParams;
 
 // Nest `part_count` polygons onto `sheet_count` fixed sheets (sheet 0's bbox sets the W x H used for

@@ -270,14 +270,16 @@ static std::vector<HolePair> precompute_hole_pairs(
 // space. A move is committed only if the candidate lies wholly within [0,sheet_w]x[0,sheet_h], clear of
 // every part already on that sheet AND every sheet hole (exact brute_overlap) — verified moves only, so it
 // can never create an overlap; it can only fill gaps and empty later sheets. Sheets are recounted after.
-static void fill_sheet_gaps(Sheets& res, const std::vector<std::pair<Part, usize>>& parts,
+// Returns the number of parts pulled forward (so the caller can iterate consolidate+fill to convergence).
+static int fill_sheet_gaps(Sheets& res, const std::vector<std::pair<Part, usize>>& parts,
                             const std::vector<std::vector<Polygon>>& per_sheet_holes,
                             f32 sheet_w, f32 sheet_h) {
-    if (!g_fill_gaps) return;
+    if (!g_fill_gaps) return 0;
     auto& P = res.placements;
     int N = (int)P.size();
     int ns = res.n_sheets > 0 ? res.n_sheets : 1;
-    if (N < 2 || ns < 2) return;                 // only meaningful when there's a later sheet to pull from
+    if (N < 2 || ns < 2) return 0;               // only meaningful when there's a later sheet to pull from
+    int nPlaced = 0;
     const f32 TWO_PI = 6.28318530718f;
     int NROT = 24, G = 40;                        // rotations x position-grid resolution per candidate (fine,
                                                   // so fragmented frame gaps are actually found). Env-tunable.
@@ -339,7 +341,7 @@ static void fill_sheet_gaps(Sheets& res, const std::vector<std::pair<Part, usize
                         P[si].verts = cand.vertices;
                         P[si].sheet = ts;
                         occ.push_back(std::move(cand));
-                        placed = true;
+                        placed = true; nPlaced++;
                     }
             }
         }
@@ -352,6 +354,170 @@ static void fill_sheet_gaps(Sheets& res, const std::vector<std::pair<Part, usize
     for (int s = 0; s < ns2; ++s) if (used[s]) remap[s] = next++;
     for (auto& p : P) if (p.sheet >= 0 && p.sheet < ns2 && remap[p.sheet] >= 0) p.sheet = remap[p.sheet];
     res.n_sheets = next > 0 ? next : res.n_sheets;
+    return nPlaced;
+}
+
+// BOTTOM-LEFT NORMALIZE post-pass (compact only): the per-strip compact_left slide tightens each part
+// against its NEIGHBOURS, but the emitted per-sheet group can still float off the sheet origin (an
+// avoidable left/bottom margin) because individual parts are blocked by each other while the whole
+// group could still slide. This pass translates EVERY placement on a sheet together by (-minX,-minY)
+// so the group is pinned to (0,0). A rigid whole-group translation preserves all relative positions,
+// so part-to-part collisions can't appear; we only re-validate bounds and sheet holes before committing
+// (skip the sheet entirely if the move would leave the sheet or clash a hole). Runs only when the
+// compact option is on, so Compact = Off is byte-identical to baseline.
+static void normalize_sheets_to_bottom_left(Sheets& res, const std::vector<std::pair<Part, usize>>& parts,
+                                            const std::vector<std::vector<Polygon>>& per_sheet_holes,
+                                            f32 sheet_w, f32 sheet_h) {
+    if (!g_final_compact) return;
+    int ns = res.n_sheets > 0 ? res.n_sheets : 1;
+    const f32 TOL = 1e-3f;
+    auto holes_for = [&](int s) -> const std::vector<Polygon>* {
+        if (per_sheet_holes.empty()) return nullptr;
+        usize hi = (s >= 0 && s < (int)per_sheet_holes.size()) ? (usize)s : per_sheet_holes.size() - 1;
+        const auto& holes = per_sheet_holes[hi];
+        return holes.empty() ? nullptr : &holes;
+    };
+
+    for (int s = 0; s < ns; ++s) {
+        f32 minx = F32_MAX, miny = F32_MAX;
+        bool any = false;
+        for (const auto& pl : res.placements) {
+            if (pl.sheet != s) continue;
+            if (pl.color_id >= parts.size()) continue;
+            Polygon poly = parts[pl.color_id].first.collision_shape->transform_clone(pl.d_transf.compose());
+            minx = min_f(minx, poly.bbox.x_min);
+            miny = min_f(miny, poly.bbox.y_min);
+            any = true;
+        }
+        if (!any) continue;
+
+        f32 dx = -minx, dy = -miny;
+        if (std::abs(dx) <= TOL && std::abs(dy) <= TOL) continue;
+
+        const std::vector<Polygon>* holes = holes_for(s);
+        // Feasibility of shifting the WHOLE sheet group by (ddx,ddy): bounds + sheet holes only (a rigid
+        // translation preserves all relative positions, so part-to-part overlaps can't appear).
+        auto feasible = [&](f32 ddx, f32 ddy) -> bool {
+            for (const auto& pl : res.placements) {
+                if (pl.sheet != s) continue;
+                if (pl.color_id >= parts.size()) continue;
+                RigidTransform moved = pl.d_transf;
+                moved.tx += ddx; moved.ty += ddy;
+                Polygon poly = parts[pl.color_id].first.collision_shape->transform_clone(moved.compose());
+                if (poly.bbox.x_min < -TOL || poly.bbox.y_min < -TOL ||
+                    poly.bbox.x_max > sheet_w + TOL || poly.bbox.y_max > sheet_h + TOL) return false;
+                if (holes) for (const auto& h : *holes) {
+                    if (!bbox_overlap(poly.bbox, h.bbox)) continue;
+                    if (brute_overlap(poly, h)) return false;
+                }
+            }
+            return true;
+        };
+
+        // Prefer the full bottom-left pin; if a sheet hole / non-rect frame blocks it, DECOUPLE the axes so
+        // one blocked axis doesn't forfeit the other (x-only, then y-only). All-or-nothing on both axes left
+        // an avoidable margin "from time to time" on holed / non-rectangular sheets.
+        if (!feasible(dx, dy)) {
+            bool fx = std::abs(dx) > TOL && feasible(dx, 0.0f);
+            bool fy = std::abs(dy) > TOL && feasible(0.0f, dy);
+            dx = fx ? dx : 0.0f;
+            dy = fy ? dy : 0.0f;
+        }
+        if (std::abs(dx) <= TOL && std::abs(dy) <= TOL) continue;
+
+        // Commit: shift the transform and the cached placed verts (sheet id untouched).
+        for (auto& pl : res.placements) {
+            if (pl.sheet != s) continue;
+            pl.d_transf.tx += dx; pl.d_transf.ty += dy;
+            for (auto& v : pl.verts) { v.x += dx; v.y += dy; }
+        }
+    }
+}
+
+// PER-SHEET RECOMPACTION post-pass (compact only): the strip-level compact_left runs ONCE on the long
+// multi-sheet strip, where a part can be blocked by a neighbour that the column-cut later moves to a
+// DIFFERENT sheet. After the cut, each emitted sheet is an independent set with extra room the strip
+// pass never used — most visible on the spill sheets, which get a far smaller strip budget (0.25 vs
+// 0.65) and pack loosely. This re-runs the exact bottom-left slide-to-contact PER emitted sheet so each
+// part settles against its true on-sheet neighbours / the sheet origin. Exact brute_overlap feasibility
+// (bbox-gated), monotone in -x then -y, so it can never create an overlap or leave the sheet; verified
+// again downstream. Compact-only (Off == baseline). Mirrors compact_left's BL path.
+static void recompact_sheets(Sheets& res, const std::vector<std::pair<Part, usize>>& parts,
+                             const std::vector<std::vector<Polygon>>& per_sheet_holes,
+                             f32 sheet_w, f32 sheet_h) {
+    if (!g_final_compact) return;
+    int ns = res.n_sheets > 0 ? res.n_sheets : 1;
+    const f32 TOL = 1e-3f;
+    const int BISECT = 18, SWEEPS = 40;
+    auto holes_for = [&](int s) -> const std::vector<Polygon>* {
+        if (per_sheet_holes.empty()) return nullptr;
+        usize hi = (s >= 0 && s < (int)per_sheet_holes.size()) ? (usize)s : per_sheet_holes.size() - 1;
+        const auto& h = per_sheet_holes[hi];
+        return h.empty() ? nullptr : &h;
+    };
+
+    struct PP { int idx; Polygon poly; RigidTransform dt; };
+    for (int s = 0; s < ns; ++s) {
+        std::vector<PP> ps;
+        for (int k = 0; k < (int)res.placements.size(); ++k) {
+            const auto& pl = res.placements[k];
+            if (pl.sheet != s) continue;
+            if ((usize)pl.color_id >= parts.size()) continue;
+            ps.push_back({k, parts[pl.color_id].first.collision_shape->transform_clone(pl.d_transf.compose()), pl.d_transf});
+        }
+        int N = (int)ps.size();
+        if (N < 2) continue;
+        const std::vector<Polygon>* SH = holes_for(s);
+
+        // Slide part i maximally along one axis (xaxis => -x, else -y); returns the distance moved.
+        auto slide = [&](int i, bool xaxis) -> f32 {
+            f32 maxd = xaxis ? ps[i].poly.bbox.x_min : ps[i].poly.bbox.y_min;  // can't cross the 0 wall
+            if (maxd <= TOL) return 0.0f;
+            auto feasible = [&](f32 d) -> bool {
+                Polygon t = ps[i].poly;
+                t.transform(AffineTransform::from_translation(xaxis ? -d : 0.0f, xaxis ? 0.0f : -d));
+                if ((xaxis ? t.bbox.x_min : t.bbox.y_min) < -TOL) return false;
+                for (int j = 0; j < N; ++j) {
+                    if (j == i) continue;
+                    if (!bbox_overlap(t.bbox, ps[j].poly.bbox)) continue;
+                    if (brute_overlap(t, ps[j].poly)) return false;
+                }
+                if (SH) for (const auto& h : *SH) {
+                    if (!bbox_overlap(t.bbox, h.bbox)) continue;
+                    if (brute_overlap(t, h)) return false;
+                }
+                return true;
+            };
+            // NOTE: do NOT bail on !feasible(0): a part may TOUCH a neighbour on the side OPPOSITE the
+            // slide direction (e.g. interlocked leaning parts touch their right neighbour) yet still be free
+            // to slide left. The bisection below already returns 0 if no positive slide is feasible (i.e. the
+            // part is blocked in the slide direction), so the old feasible(0) guard only ever WRONGLY froze
+            // such parts, leaving avoidable gaps that no later fill could use.
+            f32 lo = 0.0f, hi = maxd, best = 0.0f;
+            for (int it = 0; it < BISECT; ++it) { f32 mid = 0.5f * (lo + hi); if (feasible(mid)) { best = mid; lo = mid; } else hi = mid; }
+            if (best > TOL) {
+                ps[i].poly.transform(AffineTransform::from_translation(xaxis ? -best : 0.0f, xaxis ? 0.0f : -best));
+                if (xaxis) ps[i].dt.tx -= best; else ps[i].dt.ty -= best;
+                return best;
+            }
+            return 0.0f;
+        };
+
+        for (int sweep = 0; sweep < SWEEPS; ++sweep) {
+            bool moved = false;
+            std::sort(ps.begin(), ps.end(), [](const PP& a, const PP& b) { return a.poly.bbox.x_min < b.poly.bbox.x_min; });
+            for (int i = 0; i < N; ++i) if (slide(i, true) > TOL) moved = true;
+            std::sort(ps.begin(), ps.end(), [](const PP& a, const PP& b) { return a.poly.bbox.y_min < b.poly.bbox.y_min; });
+            for (int i = 0; i < N; ++i) if (slide(i, false) > TOL) moved = true;
+            if (!moved) break;
+        }
+
+        for (auto& p : ps) {       // commit (idx survives the sorts)
+            auto& pl = res.placements[p.idx];
+            pl.d_transf = p.dt;
+            pl.verts = p.poly.vertices;
+        }
+    }
 }
 
 extern "C" NP_EXPORT int np_nest(
@@ -417,6 +583,11 @@ extern "C" NP_EXPORT int np_nest(
         // the limiter there is the arrangement/basin, not the width-step — so it is NOT a component option).
         g_expl_bisect = false;
         if (const char* e = std::getenv("NP_BISECT")) g_expl_bisect = (std::atoi(e) != 0);
+        // PART ORDER: when the host drives ordering (P.part_order != 0) the initial placement keeps the
+        // fed order; otherwise the solver's internal largest-first sort is used (default). NP_PRESERVE_ORDER
+        // env overrides for dev A/B.
+        g_preserve_input_order = (P.part_order != 0);
+        if (const char* e = std::getenv("NP_PRESERVE_ORDER")) g_preserve_input_order = (std::atoi(e) != 0);
 
         bool preview = g_iter_mode && P.iter_budget > 0 && P.iter_budget < 500;
         g_n_workers = preview ? 4u : 0u;   // 0 => resolve to ~75% of cores
@@ -652,12 +823,27 @@ extern "C" NP_EXPORT int np_nest(
         // so under width pressure). Verified collision-free moves only — cannot create overlaps.
         // (Skipped under holes-first: the pre-pairing above already seated the smalls in their holes.)
         if (fill_holes && !g_holes_first) fill_cavities(res, parts, part_holes_centered);
-        // GAP-FILL: pull smaller parts FORWARD into earlier sheets' open gaps (so a small part isn't left
-        // on a later sheet / outside while it fits where a bigger part couldn't). Verified moves only.
-        fill_sheet_gaps(res, parts, holes_arg, sheet_w, sheet_h);
+        // CONSOLIDATE + GAP-FILL, ITERATED. The gap-fill can only seat a part into space that is CLEAN
+        // (contiguous, slid bottom-left) at the moment it runs. But each pass interacts: recompacting the
+        // sheets opens fresh full-height gaps (esp. between irregular/leaning parts that settle apart), and
+        // every part the fill pulls forward shifts its target sheet so the NEXT recompact opens yet another
+        // gap. A single recompact->fill therefore leaves "obvious" gaps unfilled — the clean column only
+        // appears on the settle AFTER the fill that created it. So loop: recompact -> normalize -> fill,
+        // until a round pulls nothing forward (bounded). All three are verified-moves-only (slide toward the
+        // origin / rigid group translation / wholly-in-bounds collision-checked placement), so iterating can
+        // only tighten and fill, never overlap. Compact = Off skips recompact/normalize (baseline preserved).
+        for (int round = 0; round < 6; ++round) {
+            recompact_sheets(res, parts, holes_arg, sheet_w, sheet_h);
+            normalize_sheets_to_bottom_left(res, parts, holes_arg, sheet_w, sheet_h);
+            if (fill_sheet_gaps(res, parts, holes_arg, sheet_w, sheet_h) == 0) break;  // converged
+        }
         // DROP INVALID: a part that doesn't actually fit (out of bounds / in a hole) is demoted to unplaced
         // (host shows it OUTSIDE the sheets) instead of wasting a fresh sheet on it.
         drop_invalid_placements(res, parts, holes_arg, sheet_w, sheet_h);
+        // FINAL CONSOLIDATE: settle the last parts the gap-fill pulled in (dropped at a grid position, not
+        // necessarily in contact), then re-pin each sheet's group to (0,0). Compact-only.
+        recompact_sheets(res, parts, holes_arg, sheet_w, sheet_h);
+        normalize_sheets_to_bottom_left(res, parts, holes_arg, sheet_w, sheet_h);
 
         for (const auto& pl : res.placements) {
             usize ci = pl.color_id;            // solver part index

@@ -115,6 +115,14 @@ inline bool g_holes_first = false;
 // the step back on success. OFF => the shrink step stays flat and the failure path perturbs => bit-identical.
 inline bool g_expl_bisect = false;
 
+// PART ORDER override (host "Order" option). The initial constructive placement (InitialPlacer::
+// construct) normally IGNORES the fed part order and sorts parts largest-first internally
+// (convex_hull_area * diameter, descending) — so the host's chosen feed order has no effect. When this
+// is on, construct() instead places parts in the EXACT order the host fed them, so the host fully
+// controls ordering (Input / Smallest / Longest / Widest / Random). OFF (default) => the proven
+// internal largest-first sort, byte-identical to before. Host sets it for every non-LargestFirst mode.
+inline bool g_preserve_input_order = false;
+
 struct IterationTerminator : Terminator {
     unsigned long long kill_at = 0;
     bool kill() const override { return g_cancel.load(std::memory_order_relaxed) || g_iter_count >= kill_at; }

@@ -818,6 +818,45 @@ namespace nest_rhino_lib
             }
         }
 
+        // Compute the solver VISIT ORDER for the parts (groups): a permutation `order` where
+        // order[visitPosition] = groupIndex. The solver processes parts in this order so larger / more-
+        // constraining pieces settle first (closer to NFP), but the result is mapped back by ORIGINAL
+        // group index — so every component OUTPUT (transforms, sheet ids, borders, geometry) stays in the
+        // original input order. That is what lets the caller apply the Transforms output to the
+        // UN-reordered input geometry. This method does NOT mutate nest_geo (it only reads the outer rings).
+        //
+        // orderMode: 0 = Input (identity), 1 = LargestFirst, 2 = SmallestFirst, 3 = LongestFirst,
+        //            4 = WidestFirst, 5 = Random (deterministic from `seed`). Keys come from each group's
+        // OUTER nesting polyline (boundary_sorted[i][0]); the original index is the final tie-breaker.
+        public int[] compute_part_order(int orderMode, int seed)
+        {
+            int n = this.boundary_sorted.Count;
+            var order = new int[n < 0 ? 0 : n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            if (orderMode <= 0 || n < 2) return order;   // Input (or nothing to reorder)
+
+            // Per-group sort keys from the outer ring (absolute polygon area + axis-aligned bbox dims).
+            var area = new double[n];
+            var bboxArea = new double[n];
+            var width = new double[n];
+            var height = new double[n];
+            var maxDim = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                var outer = this.boundary_sorted[i][0];
+                area[i] = Math.Abs(poly_area(outer.Item2));
+                BoundingBox bb = outer.Item3;
+                double w = bb.Max.X - bb.Min.X, h = bb.Max.Y - bb.Min.Y;
+                if (w < 0) w = 0; if (h < 0) h = 0;
+                width[i] = w; height[i] = h;
+                bboxArea[i] = w * h;
+                maxDim[i] = Math.Max(w, h);
+            }
+
+            // Permutation (pure, Rhino-free -> unit-testable headless).
+            return part_order.compute_order_permutation(orderMode, seed, area, bboxArea, width, height, maxDim);
+        }
+
         /// <summary>
         /// Merges multiple nest_geo instances into a single combined nest_geo instance
         /// </summary>

@@ -54,13 +54,16 @@ struct InitialPlacer {
         usize n_parts = instance.parts.size();
         std::vector<usize> ids;
         for (usize i = 0; i < n_parts; ++i) ids.push_back(i);
-        std::stable_sort(ids.begin(), ids.end(), [&](usize a, usize b) {
-            const Polygon& sa = *instance.part(a).collision_shape;
-            const Polygon& sb = *instance.part(b).collision_shape;
-            f32 ka = sa.surrogate_ref().convex_hull_area * sa.diameter;
-            f32 kb = sb.surrogate_ref().convex_hull_area * sb.diameter;
-            return ka > kb; // descending (Reverse)
-        });
+        // Default: place largest-first (proven heuristic). When the host drives ordering
+        // (g_preserve_input_order), keep the EXACT fed order so its "Order" option takes effect.
+        if (!g_preserve_input_order)
+            std::stable_sort(ids.begin(), ids.end(), [&](usize a, usize b) {
+                const Polygon& sa = *instance.part(a).collision_shape;
+                const Polygon& sb = *instance.part(b).collision_shape;
+                f32 ka = sa.surrogate_ref().convex_hull_area * sa.diameter;
+                f32 kb = sb.surrogate_ref().convex_hull_area * sb.diameter;
+                return ka > kb; // descending (Reverse)
+            });
         std::vector<usize> order;
         for (usize id : ids)
             for (usize q = 0; q < prob.part_demand_qtys[id]; ++q) order.push_back(id);

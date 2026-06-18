@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Headless unit tests for the collision part-ordering core. Links the Rhino-FREE part_order.cs
+       source directly (no RhinoCommon / Grasshopper reference), so `dotnet run` works on any machine
+       without a Rhino install. Run it from the repo root with: dotnet run on this project. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>opennest_2_tests</AssemblyName>
+    <RootNamespace>opennest_2_tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\opennest_2\nest_rhino_lib\part_order.cs" Link="part_order.cs" />
+  </ItemGroup>
+
+</Project>

@@ -341,7 +341,9 @@ namespace opennest_2
 
                 // element_holes / poles / compact: parse BY NAME (robust to dropdown order). Sheet holes are
                 // ALWAYS kept out when the sheet has them (no toggle). element_holes: 0=off, 1=fill, 2=fill-first.
-                int partHolesMode = 1; int poles = 48; bool compact = true; int fitMode = 0;   // 0 = all parts / fewest sheets (default)
+                int partHolesMode = 1; int poles = 48; int compactMode = 1; int fitMode = 0;   // compact: 0=Off 1=Bottom-Left 2=Multi; fit 0 = all parts / fewest sheets (default)
+                int orderMode = 1; int orderSeed = 100;   // order: 0=Input 1=LargestFirst 2=SmallestFirst 3=LongestFirst 4=WidestFirst 5=Random (Random uses Seed)
+                int wiggleMode = 0;   // wiggle: 0=Off (lock rotation to the discrete 'Rotations' set, no off-axis drift) 1=On (free continuous rotation, legacy)
                 foreach (var ln in parameters_text)
                 {
                     string t = (ln ?? "").Trim();
@@ -349,15 +351,22 @@ namespace opennest_2
                     if (tk.Length < 2) continue;
                     if (t.StartsWith("element_holes", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int em)) partHolesMode = em;
                     else if (t.StartsWith("poles", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int pv)) poles = pv;
-                    else if (t.StartsWith("compact", StringComparison.OrdinalIgnoreCase) && double.TryParse(tk[tk.Length - 1], out double cv)) compact = (cv != 0.0);
+                    else if (t.StartsWith("compact", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int cv)) compactMode = cv;
+                    else if (t.StartsWith("order", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int ov)) orderMode = ov;
+                    else if (t.StartsWith("seed", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int sv)) orderSeed = sv;
                     else if (t.StartsWith("fit", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int fm)) fitMode = fm;
+                    else if (t.StartsWith("wiggle", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int wm)) wiggleMode = wm;
                 }
 
                 int max_iterations = 1;
                 DA.GetData(3, ref max_iterations);   // Iterations shifted to index 3 (Options inserted at 2)
 
+                // PART ORDERING (orderMode/orderSeed) is applied INSIDE Flatten as the solver VISIT order:
+                // the solver settles larger/more-constraining pieces first, but every output (transforms,
+                // sheet ids, borders, geometry) is keyed back to the ORIGINAL input order — so the result is
+                // identical-order to Order=Input and the Transforms output still matches the input geometry.
                 NpRun pending = new NpRun();
-                try { pending.Flatten(nest_sheets, nest_geo_dup, parameters, max_iterations, partHolesMode, poles, compact, fitMode); }
+                try { pending.Flatten(nest_sheets, nest_geo_dup, parameters, max_iterations, partHolesMode, poles, compactMode, fitMode, orderMode, orderSeed, wiggleMode); }
                 catch (Exception ex) { Rhino.RhinoApp.WriteLine(ex.ToString()); ReleaseEngine(); this.Message = "input error"; return; }
                 if (!pending.Ready) { ReleaseEngine(); this.Message = "no geometry / sheet"; return; }
 
@@ -753,9 +762,24 @@ namespace opennest_2
 
         public void Flatten(nest_rhino_lib.nest_sheets nest_sheets, nest_rhino_lib.nest_geo nest_geo,
                             List<double> parameters, int max_iterations, int partHolesMode = 1,
-                            int poles = 0, bool compact = false, int fitMode = 0)
+                            int poles = 0, int compactMode = 1, int fitMode = 0,
+                            int orderMode = 0, int orderSeed = 0, int wiggleMode = 0)
         {
             int nGroups = nest_geo.boundary_sorted.Count;
+
+            // WIGGLE OFF (default): lock every part WITHOUT an explicit per-part rotation count to the
+            // discrete 'Rotations' set (num_rotations) instead of the solver's free-continuous default.
+            // Continuous parts get their angle "wiggled" during refinement and drift a few degrees off-axis
+            // (more iters = more drift), which stops strips/rects from tiling and opens wedge-shaped gaps;
+            // a discrete part is sampled over the SAME orientation set but its rotation is LOCKED in refine
+            // (no wiggle), so it stays on-axis. WIGGLE ON keeps the legacy continuous behaviour.
+            int numRot = Math.Max(1, (parameters != null && parameters.Count > 0) ? (int)parameters[0] : 32);
+
+            // Solver VISIT order: visit[v] = original group index. Parts are FED to the solver in this
+            // order (so larger pieces settle first when orderMode != Input), but flatGroup / to_xy /
+            // outputs are all keyed by the ORIGINAL group index below, so every output stays in input
+            // order. orderMode = 0 (Input) returns the identity, i.e. byte-identical to before.
+            int[] visit = nest_geo.compute_part_order(orderMode, orderSeed);
 
             // per-group orientation onto WorldXY (matches rhino_example.to_xy: the part's first outer
             // vertex becomes the local frame origin).
@@ -778,14 +802,17 @@ namespace opennest_2
             List<int> phc = new List<int>();    // part-hole count per flat part
             List<int> phvc = new List<int>();   // vertex count per part-hole (part-major)
             List<double> phxy = new List<double>();
-            for (int i = 0; i < nGroups; i++)
+            for (int vi = 0; vi < nGroups; vi++)
             {
+                int i = visit[vi];   // ORIGINAL group index; parts are fed in visit order but keyed by i
                 int ncopies = 1;
                 int gi = nest_geo.geometry_sorted[i][0];
                 if (gi >= 0 && gi < nest_geo.copies.Count) ncopies = Math.Max(1, nest_geo.copies[gi]);
                 int rotOverride = 0;   // 0 = free continuous rotation (the solver default)
                 if (nest_geo.rotations != null && gi >= 0 && gi < nest_geo.rotations.Count)
                     rotOverride = Math.Max(0, nest_geo.rotations[gi]);
+                // Wiggle Off + no explicit per-part count -> lock to num_rotations discrete orientations.
+                if (rotOverride == 0 && wiggleMode == 0) rotOverride = numRot;
 
                 Polyline outer = new Polyline(nest_geo.boundary_sorted[i][0].Item2);
                 outer.Transform(to_xy[i]);
@@ -859,7 +886,9 @@ namespace opennest_2
             }
 
             // options -> NpParams. ONLY the knobs nest_physics actually uses are kept; the SvgNest-only
-            // wiggle / placement_type / mutation / population / time were removed from the Options.
+            // placement_type / mutation / population / time were removed from the Options. (The "Wiggle"
+            // option here is unrelated to the old SvgNest wiggle: it toggles ROTATIONAL wiggle in the
+            // physics refinement, applied above as a per-part discrete-vs-continuous rotation range.)
             // Positional order (spacing + simplify removed): [0]=num_of_rotations [1]=seed [2]=starts.
             Func<int, double, double> GetP = (idx, def) => (idx >= 0 && idx < parameters.Count) ? parameters[idx] : def;
             NpParams np = new NpParams();
@@ -874,8 +903,12 @@ namespace opennest_2
             np.n_starts = Math.Max(1, (int)GetP(2, 1));   // multi-start: run N seeds, keep the densest (positional [2] after spacing+simplify removed)
             np.part_holes_mode = partHolesMode;   // 0=off, 1=post-pass fill, 2=fill-first (from Element Holes dropdown)
             np.pole_max = poles > 0 ? poles : 0;      // surrogate poles/part (16 ≈ 2.7x faster; 0 = default 48)
-            np.final_compact = compact ? 1 : 0;       // post-relaxation compaction slide (tighter pack)
+            np.final_compact = compactMode;           // 0=Off, 1=Bottom-Left, 2=Multi (post-relaxation compaction slide + sheet normalize)
             np.fit_mode = fitMode;                    // 0 = all parts / fewest sheets; 1 = ONE sheet, max fill (overflow placed outside)
+            // PART ORDER: LargestFirst (1) keeps the solver's proven internal largest-first sort (part_order=0,
+            // zero regression). Every other mode tells the solver to PRESERVE the order we fed parts in (visit
+            // order above), so Input / Smallest / Longest / Widest / Random actually take effect.
+            np.part_order = (orderMode == 1) ? 0 : 1;
 
             int F = flatGroup.Count;
             double[] out_tx = new double[F == 0 ? 1 : F];

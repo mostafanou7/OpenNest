@@ -319,7 +319,7 @@ inline void compact_left(Layout& live, f32 sheet_w, f32 sheet_h, const std::vect
         // passes only ever REDUCE an extent; the inward passes are width-capped (a move may never push a
         // part's x_max past the current strip width) and height-clamped (y within [0, sheet_h]). Same EXACT
         // brute_overlap feasibility => never creates overlap, strictly non-widening; the caller re-verifies.
-        const int SWEEPS = 16;
+        const int SWEEPS = 32;
         const f32 INF = std::numeric_limits<f32>::max();
         // Slide part i along unit dir (ux,uy), up to maxd; width_cap forbids pushing x_max past it. Returns dist.
         auto slide_dir = [&](int i, f32 ux, f32 uy, f32 maxd, f32 width_cap) -> f32 {
@@ -375,21 +375,32 @@ inline void compact_left(Layout& live, f32 sheet_w, f32 sheet_h, const std::vect
                 if (len < TOL) continue;
                 if (slide_dir(i, dx / len, dy / len, len, width_cap) > TOL) moved = true;
             }
-            // D3: toward nearest-neighbour centroid (closes pair gaps; stops at contact)
+            // D3: toward EVERY other part, nearest first (closes pair gaps; stops at contact). Sliding
+            // toward only the single nearest neighbour left a gap to any SECOND neighbour untargeted (the
+            // gap the host sees between borders that "should" touch). Iterating all neighbours nearest-first,
+            // re-reading the centroid after each committed slide, closes those too. width_cap keeps it
+            // strictly non-widening, exact brute_overlap keeps it overlap-free, so it's still monotone-safe.
+            std::vector<int> nbr(N);
             for (int i = 0; i < N; ++i) {
                 Point ci = ps[i].poly.centroid();
-                int nn = -1; f32 bestdd = INF;
-                for (int j = 0; j < N; ++j) {
+                for (int j = 0; j < N; ++j) nbr[j] = j;
+                std::sort(nbr.begin(), nbr.end(), [&](int a, int b) {
+                    Point ca = ps[a].poly.centroid(), cb = ps[b].poly.centroid();
+                    f32 da = (ca.x - ci.x) * (ca.x - ci.x) + (ca.y - ci.y) * (ca.y - ci.y);
+                    f32 db = (cb.x - ci.x) * (cb.x - ci.x) + (cb.y - ci.y) * (cb.y - ci.y);
+                    return da < db;
+                });
+                for (int idx = 0; idx < N; ++idx) {
+                    int j = nbr[idx];
                     if (j == i) continue;
                     Point cj = ps[j].poly.centroid();
-                    f32 dd = (cj.x - ci.x) * (cj.x - ci.x) + (cj.y - ci.y) * (cj.y - ci.y);
-                    if (dd < bestdd) { bestdd = dd; nn = j; }
+                    f32 dx = cj.x - ci.x, dy = cj.y - ci.y, len = std::sqrt(dx * dx + dy * dy);
+                    if (len < TOL) continue;
+                    if (slide_dir(i, dx / len, dy / len, len, width_cap) > TOL) {
+                        moved = true;
+                        ci = ps[i].poly.centroid();   // re-read: part moved, later targets relative to new pos
+                    }
                 }
-                if (nn < 0) continue;
-                Point cn = ps[nn].poly.centroid();
-                f32 dx = cn.x - ci.x, dy = cn.y - ci.y, len = std::sqrt(dx * dx + dy * dy);
-                if (len < TOL) continue;
-                if (slide_dir(i, dx / len, dy / len, len, width_cap) > TOL) moved = true;
             }
             if (!moved) break;
         }

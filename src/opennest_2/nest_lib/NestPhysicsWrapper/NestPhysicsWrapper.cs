@@ -21,6 +21,7 @@ namespace NestPhysics
         public int pole_max;          // surrogate poles per part (0 = default 48; ~16 is ~2.7x faster, tighter at low iters)
         public int final_compact;     // 1 = post-relaxation left/down compaction slide (reclaims slack -> fewer spills)
         public int fit_mode;          // 0 = all parts on fewest sheets (default); 1 = ONE sheet, max fill (overflow reported unplaced -> host lays it outside)
+        public int part_order;        // 0 = solver internal largest-first (default); 1 = preserve host feed order (host "Order" option drives it)
     }
 
     // P/Invoke into nest_physics.dll (the C++ sparrow port + penetration-depth overlap proxy).

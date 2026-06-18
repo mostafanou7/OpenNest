@@ -3,7 +3,7 @@
 Nests parts onto sheets with the physics collision solver - packs tightly and can fill part cavities. Feed it the Sheets and Geometry components.
 
 !!! tip "Recommended settings (single start, one sheet)"
-    **Iterations 4000**, **Rotations 3600**, **Starts 1**, **Poles 48**, **Compact Bottom-Left**. These are the
+    **Iterations 4000**, **Rotations 3600**, **Starts 1**, **Poles 48**, **Compact Bottom-Left**, **Order Largest First**. These are the
     defaults. If a run spills onto a second sheet, change the **Seed** and run again. (Fewer Poles is faster but
     can pack worse; a single high-rotation start is what closes the pack — no multi-start needed.)
 
@@ -50,6 +50,8 @@ On-canvas settings shown on the component body (zoom in on the component to reve
 | **Starts** | Number | 1 | 1 – 64 | Multi-start: run this many seeds and keep the densest; stops early at the first single-sheet result. 1 = single run (recommended with high Rotations). |
 | **Element Holes** | Choice | Fill | Off · Fill · Fill First | Nest small **parts** into larger parts' holes. **Fill** = after the main nest; **Fill First** = pre-pack into holes before nesting (sometimes tighter). Sheet holes are always kept clear automatically. |
 | **Poles** | Number | 48 | 4 – 64 | Inscribed circles per part used for collision tests. More = more accurate (cleaner pack); fewer = faster but can pack worse. |
-| **Compact** | Choice | Bottom-Left | Off · Bottom-Left · Multi | Post-pack tightening slide. **Bottom-Left** slides parts down-then-left; **Multi** slides from several directions. |
+| **Compact** | Choice | Bottom-Left | Off · Bottom-Left · Multi | Post-pack tightening slide, then each emitted sheet's parts are pinned to the bottom-left corner (no avoidable left/bottom margin). **Bottom-Left** slides parts down-then-left; **Multi** slides from several directions. **Off** leaves the raw solver placement untouched. |
+| **Order** | Choice | Largest First | Input · Largest First · Smallest First · Longest First · Widest First · Random | Order parts are fed to the solver. **Largest First** (default) settles big / more-constraining pieces before small ones, which usually packs better (closer to the NFP solver). **Input** keeps the original order (for debugging or pre-sorted geometry). **Random** shuffles deterministically by **Seed**. Sheets are never reordered. |
 | **Fit** | Choice | All parts (fewest sheets) | One sheet (max fill) · All parts (fewest sheets) | **All parts** = use as many sheets as needed so nothing is left off (default). **One sheet** = fill a single sheet as full as possible; parts that don't fit are placed **outside**. |
+| **Wiggle** | Choice | Off (locked) | Off (locked) · On (free) | Rotational wiggle during the relaxation refinement. **Off** (default) locks each part to the discrete **Rotations** orientation set so parts stay on-axis — strips and rectangles tile tightly. **On** lets parts rotate **continuously**; they can drift a few degrees off-axis and open wedge-shaped gaps, and *more iterations make the drift worse*. Parts given an explicit per-part rotation count are always locked regardless. |
 | **Sheet Font** | Text | `MecSoft_Font-1 1` | — | Sheet-number label: font name + text size. |
