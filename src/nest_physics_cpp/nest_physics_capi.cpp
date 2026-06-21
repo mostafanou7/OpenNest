@@ -7,6 +7,7 @@
 #include <thread>
 #include <algorithm>
 #include <cstdlib>
+#include <set>
 
 using namespace nest;
 
@@ -520,6 +521,182 @@ static void recompact_sheets(Sheets& res, const std::vector<std::pair<Part, usiz
     }
 }
 
+// FIT-ON-ONE-SHEET oracle (for reduce_sheets): can the given parts (by FULL part index `ids`) co-exist on a
+// single sheet_w x sheet_h bin? Returns true + each part's new (transform, verts) in `out` (parallel to
+// `ids`) iff the relaxer packs them all within sheet_w with zero overlap. `init_pose` (parallel to `ids`,
+// optional) is a WARM-START layout: the target sheet's parts at their CURRENT positions + the new mover at a
+// guess pose. Warm-starting from the target's already-dense pack turns "absorb a mover" into a fast, reliable
+// settle (the relaxer only has to make room for the addition) instead of cold-packing everything from scratch
+// — which a weak relaxer falsely reports as "doesn't fit" when the required density is high (94-98%).
+static bool fit_one_sheet(const std::vector<std::pair<Part, usize>>& parts, const CollisionConfig& engine,
+                          const std::vector<int>& ids, const std::vector<RigidTransform>& init_pose,
+                          const std::vector<Polygon>* holes,
+                          f32 sheet_w, f32 sheet_h, double budget, uint64_t seed,
+                          std::vector<std::pair<RigidTransform, std::vector<Point>>>& out) {
+    if (ids.empty()) return false;
+    f32 area = 0.0f;
+    for (int id : ids) {
+        if ((usize)id >= parts.size() || !parts[(usize)id].first.collision_shape) return false;
+        area += parts[(usize)id].first.collision_shape->area;
+    }
+    if (area > sheet_w * sheet_h * 0.999f) return false;          // can't fit by area alone
+    std::vector<usize> idx(ids.begin(), ids.end());
+    auto sub = subset_items(parts, idx);                          // re-ids to 0..k-1 in `ids` order
+    // Build the warm-start layout (parts placed at init_pose; overlaps are fine, the relaxer separates them).
+    StripSolution warm; bool have_warm = (init_pose.size() == ids.size());
+    if (have_warm) {
+        Strip wstrip(sheet_h, engine, part_modify(), sheet_w);
+        StripProblem wprob(StripInstance(sub, wstrip));
+        try { for (usize i = 0; i < ids.size(); ++i) wprob.place_item(Placement{i, init_pose[i]}); }
+        catch (...) { have_warm = false; }
+        if (have_warm) warm = wprob.save();
+    }
+    unsigned saved_nw = g_n_workers;
+    g_n_workers = 4u;
+    if (const char* e = std::getenv("NP_REDUCE_WORKERS")) { int w = std::atoi(e); if (w > 0) g_n_workers = (unsigned)w; }
+    StripResult R = run_strip(sub, engine, sheet_h, sheet_w, budget, seed, 2, holes, nullptr, have_warm ? &warm : nullptr);
+    g_n_workers = saved_nw;
+    if (R.width > sheet_w + 1e-2f) return false;                  // doesn't compress within one sheet's width
+    Layout live = Layout::from_snapshot(R.sol.layout_snapshot);
+    compact_left(live, sheet_w, sheet_h, holes);                  // tidy left (no-op unless g_final_compact)
+    out.assign(ids.size(), { RigidTransform(), {} });
+    std::vector<Polygon> placed; placed.reserve(ids.size());
+    int n = 0;
+    live.placed_parts.for_each([&](PartKey, const PlacedPart& pi) {
+        if ((usize)pi.part_id < ids.size()) { out[(usize)pi.part_id] = { pi.d_transf, pi.shape->vertices }; placed.push_back(*pi.shape); n++; }
+    });
+    if (n != (int)ids.size()) return false;
+    // CRITICAL: width <= sheet_w does NOT imply a valid pack — the relaxer may not have separated all parts
+    // (esp. from a warm start where the mover begins overlapping). Verify EXACTLY: every part in-bounds, no
+    // part-part overlap, no part-hole overlap. Only an overlap-free, in-bounds layout is a real fit.
+    for (const auto& p : placed)
+        if (p.bbox.x_min < -1e-2f || p.bbox.y_min < -1e-2f || p.bbox.x_max > sheet_w + 1e-2f || p.bbox.y_max > sheet_h + 1e-2f)
+            return false;
+    for (usize i = 0; i < placed.size(); ++i)
+        for (usize j = i + 1; j < placed.size(); ++j)
+            if (bbox_overlap(placed[i].bbox, placed[j].bbox) && brute_overlap(placed[i], placed[j])) return false;
+    if (holes) for (const auto& p : placed)
+        for (const auto& h : *holes)
+            if (bbox_overlap(p.bbox, h.bbox) && brute_overlap(p, h)) return false;
+    return true;
+}
+
+// SHEET-REDUCTION pass: try to use FEWER sheets by EMPTYING the sparsest sheet — redistributing its parts
+// onto the others. Unlike fill_sheet_gaps (which only inserts a part into a FROZEN gap), this re-relaxes a
+// target sheet TOGETHER WITH the movers, so the target's own parts SHUFFLE to make room. This reaches
+// packings the greedy slice-and-carry can't (e.g. collapsing 5 loosely-filled sheets to 4). Strictly
+// improving: it commits only when a whole sheet is emptied (partial moves are reverted). Returns true if a
+// sheet was removed (caller should re-consolidate and call again until it returns false).
+static bool reduce_sheets(Sheets& res, const std::vector<std::pair<Part, usize>>& parts,
+                          const CollisionConfig& engine,
+                          const std::vector<std::vector<Polygon>>& per_sheet_holes,
+                          f32 sheet_w, f32 sheet_h, double budget, uint64_t seed, int& calls_budget) {
+    int ns = res.n_sheets > 0 ? res.n_sheets : 1;
+    if (ns < 2 || calls_budget <= 0) return false;
+    auto holes_for = [&](int s) -> const std::vector<Polygon>* {
+        if (per_sheet_holes.empty()) return nullptr;
+        usize hi = (s >= 0 && s < (int)per_sheet_holes.size()) ? (usize)s : per_sheet_holes.size() - 1;
+        const auto& h = per_sheet_holes[hi];
+        return h.empty() ? nullptr : &h;
+    };
+    std::vector<std::vector<int>> bySheet(ns);     // placement indices per sheet
+    std::vector<f32> areaSheet(ns, 0.0f);
+    for (int k = 0; k < (int)res.placements.size(); ++k) {
+        const auto& pl = res.placements[k];
+        if (pl.sheet < 0 || pl.sheet >= ns || (usize)pl.color_id >= parts.size()) continue;
+        bySheet[pl.sheet].push_back(k);
+        areaSheet[pl.sheet] += parts[(usize)pl.color_id].first.collision_shape->area;
+    }
+    std::vector<int> cand;                          // sheets to TRY to eliminate, sparsest (least area) first
+    for (int s = 0; s < ns; ++s) if (!bySheet[s].empty()) cand.push_back(s);
+    std::sort(cand.begin(), cand.end(), [&](int a, int b) { return areaSheet[a] < areaSheet[b]; });
+    const f32 SHEET_AREA = sheet_w * sheet_h;
+    // total free area across all used sheets (for the per-candidate feasibility pre-check)
+    f32 totalFree = 0.0f;
+    for (int s = 0; s < ns; ++s) if (!bySheet[s].empty()) totalFree += SHEET_AREA - areaSheet[s];
+
+    for (int L : cand) {
+        if (calls_budget <= 0) break;
+        // FEASIBILITY PRE-CHECK (free, no relaxer call): emptying L needs the OTHER sheets' free area to be
+        // at least L's area. If not, it's provably impossible -> skip instantly. (This is the "compare
+        // occupied vs total area" guard: when the used sheets are too full to absorb a whole sheet, we stop
+        // wasting relaxer calls and accept the current count as optimal.)
+        if ((totalFree - (SHEET_AREA - areaSheet[L])) < areaSheet[L]) continue;
+        std::vector<SheetPlacement> snapshot = res.placements;   // revert partial moves if L can't be emptied
+        // movers, LARGEST area first (hardest to seat first => fail fast if L can't be emptied)
+        std::vector<int> movers;
+        for (int k : bySheet[L]) movers.push_back((int)res.placements[k].color_id);
+        std::sort(movers.begin(), movers.end(), [&](int a, int b) {
+            return parts[(usize)a].first.collision_shape->area > parts[(usize)b].first.collision_shape->area; });
+        std::vector<int> targets;                                // other sheets, most free area first
+        for (int s = 0; s < ns; ++s) if (s != L && !bySheet[s].empty()) targets.push_back(s);
+        std::sort(targets.begin(), targets.end(), [&](int a, int b) {
+            return (SHEET_AREA - areaSheet[a]) > (SHEET_AREA - areaSheet[b]); });
+        // Seed-driven rotation of the target order: each retry (fresh seed) tries movers against a different
+        // first target, so the seed-retry explores different GREEDY ASSIGNMENTS — not just a re-rolled re-pack
+        // RNG. Some layouts are only reducible under a particular assignment order, so this matters.
+        if (targets.size() > 1) {
+            size_t off = (size_t)(seed % (uint64_t)targets.size());
+            std::rotate(targets.begin(), targets.begin() + (long)off, targets.end());
+        }
+
+        // Each target accumulates movers (indexed by sheet id): tIds[T] = its current id set, tPose[T] = the
+        // matching CURRENT poses (warm-start seed), tOut[T] = the re-packed placements, touched[T] = gained a
+        // mover. A mover goes to the first target that can absorb it (that target's parts shuffle to fit).
+        std::vector<std::vector<int>> tIds(ns);
+        std::vector<std::vector<RigidTransform>> tPose(ns);
+        std::vector<std::vector<std::pair<RigidTransform, std::vector<Point>>>> tOut(ns);
+        std::vector<char> touched(ns, 0);
+        for (int T : targets)
+            for (int k : bySheet[T]) { tIds[T].push_back((int)res.placements[k].color_id); tPose[T].push_back(res.placements[k].d_transf); }
+
+        bool all_placed = true;
+        for (int m : movers) {
+            const Polygon& mcs = *parts[(usize)m].first.collision_shape;
+            f32 marea = mcs.area;
+            // warm-start guess for the mover: drop it at the bottom-right corner, in-bounds (relaxer settles it)
+            RigidTransform mguess(0.0f, sheet_w - mcs.bbox.x_max, -mcs.bbox.y_min);
+            bool placed = false;
+            for (int T : targets) {
+                if (calls_budget <= 0) { all_placed = false; break; }
+                f32 used = 0.0f; for (int id : tIds[T]) used += parts[(usize)id].first.collision_shape->area;
+                if (used + marea > SHEET_AREA * 0.999f) continue;          // area gate (cheap reject)
+                std::vector<int> tryIds = tIds[T]; tryIds.push_back(m);
+                std::vector<RigidTransform> tryPose = tPose[T]; tryPose.push_back(mguess);
+                std::vector<std::pair<RigidTransform, std::vector<Point>>> o2;
+                --calls_budget;
+                if (fit_one_sheet(parts, engine, tryIds, tryPose, holes_for(T), sheet_w, sheet_h, budget, seed, o2)) {
+                    tIds[T] = std::move(tryIds);
+                    tPose[T].clear(); for (auto& pr : o2) tPose[T].push_back(pr.first);   // update warm-start seed
+                    tOut[T] = std::move(o2); touched[T] = 1; placed = true; break;
+                }
+            }
+            if (!placed) { all_placed = false; break; }
+        }
+
+        if (all_placed) {                           // every mover seated -> L empties; commit + renumber
+            for (int T = 0; T < ns; ++T) {
+                if (!touched[T]) continue;
+                auto& out = tOut[T]; auto& ids = tIds[T];
+                for (size_t i = 0; i < ids.size() && i < out.size(); ++i) {
+                    int cid = ids[i];
+                    for (auto& pl : res.placements)
+                        if ((int)pl.color_id == cid) { pl.sheet = T; pl.d_transf = out[i].first; pl.verts = out[i].second; break; }
+                }
+            }
+            std::vector<int> used(ns, 0);
+            for (auto& pl : res.placements) if (pl.sheet >= 0 && pl.sheet < ns) used[pl.sheet] = 1;
+            std::vector<int> remap(ns, -1); int next = 0;
+            for (int s = 0; s < ns; ++s) if (used[s]) remap[s] = next++;
+            for (auto& pl : res.placements) if (pl.sheet >= 0 && pl.sheet < ns && remap[pl.sheet] >= 0) pl.sheet = remap[pl.sheet];
+            res.n_sheets = next > 0 ? next : res.n_sheets;
+            return true;
+        }
+        res.placements = std::move(snapshot);       // couldn't empty L -> undo, try the next candidate
+    }
+    return false;
+}
+
 extern "C" NP_EXPORT int np_nest(
     int           part_count,
     const int*    part_vertex_counts,
@@ -723,127 +900,146 @@ extern "C" NP_EXPORT int np_nest(
         bool reduced = ((int)hf_keep.size() != NP_all);
         const std::vector<std::pair<Part, usize>>& nest_parts = reduced ? parts_reduced : parts;
 
-        // Multi-start: run n_starts independent seeds (each at the given budget) and keep the densest
-        // (fewest sheets, then smallest last-sheet width). Robust against this instance's run-to-run
-        // variance; n_starts==1 is the original single run.
         const size_t n_to_place = nest_parts.size();
-        auto score = [&](const Sheets& r) -> double {
-            double w = r.widths.empty() ? 0.0 : r.widths.back();
-            if (fit_mode == 1) {
-                // one-sheet max-fill: MAXIMISE parts on the single sheet (fewest left off), then tighter.
-                long overflow = (long)n_to_place - (long)r.placements.size();
-                if (overflow < 0) overflow = 0;
-                return (double)overflow * 1e9 + w;     // lower = fewer left off = fuller sheet
+
+        // FINALIZE a raw greedy_fill result into a fully consolidated, FULL-part-indexed nest: remap the
+        // reduced indices back, re-seat the holes-first smalls, fill cavities, run the iterated
+        // recompact/normalize/gap-fill loop, drop parts that don't fit, then a final settle. The result is
+        // exactly what would be emitted, so we can SCORE the true (post-consolidation) quality of an attempt.
+        auto finalize = [&](Sheets r) -> Sheets {
+            // reduced (oversized/holes-first) -> full part indices
+            if (reduced)
+                for (auto& pl : r.placements)
+                    if ((usize)pl.color_id < hf_keep.size()) pl.color_id = (usize)hf_keep[(size_t)pl.color_id];
+            // holes-first: re-add each deferred small inside its now-placed host
+            if (g_holes_first) {
+                for (const auto& pr : hf_pairs) {
+                    int hsheet = -1; RigidTransform hT;
+                    for (const auto& pl : r.placements)
+                        if ((int)pl.color_id == pr.host) { hsheet = pl.sheet; hT = pl.d_transf; break; }
+                    if (hsheet < 0) continue;
+                    RigidTransform sd = pr.rel.compose().transform(hT.compose()).decompose();
+                    SheetPlacement sp; sp.color_id = (usize)pr.small; sp.sheet = hsheet; sp.d_transf = sd;
+                    sp.verts = parts[(size_t)pr.small].first.collision_shape->transform_clone(sd.compose()).vertices;
+                    r.placements.push_back(std::move(sp));
+                }
             }
-            double pen = r.ok ? 0.0 : 1e15;            // unplaced parts => very bad
-            return pen + (double)r.n_sheets * 1e9 + w; // lower is better
+            // fill cavities, then the iterated consolidate+gap-fill loop, drop-invalid, final settle.
+            if (fill_holes && !g_holes_first) fill_cavities(r, parts, part_holes_centered);
+            for (int round = 0; round < 6; ++round) {
+                recompact_sheets(r, parts, holes_arg, sheet_w, sheet_h);
+                normalize_sheets_to_bottom_left(r, parts, holes_arg, sheet_w, sheet_h);
+                if (fill_sheet_gaps(r, parts, holes_arg, sheet_w, sheet_h) == 0) break;  // converged
+            }
+            drop_invalid_placements(r, parts, holes_arg, sheet_w, sheet_h);
+            recompact_sheets(r, parts, holes_arg, sheet_w, sheet_h);
+            normalize_sheets_to_bottom_left(r, parts, holes_arg, sheet_w, sheet_h);
+            return r;
         };
-        Sheets res;
-        bool have = false;
-        if (n_starts <= 1) {
-            res = greedy_fill(nest_parts, engine, sheet_w, sheet_h, budget, max_bins, holes_arg, seed);
-            have = true;
-        } else {
-            // MULTI-START portfolio. DEFAULT = SEQUENTIAL full-worker starts: each start gets the FULL
-            // best-of-~75%-cores worker pool (strongest per start; the proven 47/1 recipe), run one at a
-            // time, keeping the densest by `score`, with EARLY-EXIT the instant a start lands one sheet
-            // (the goal -> no point continuing). On a ~1/6-per-start instance this needs ~6 starts on
-            // average to hit one sheet, but stops as soon as it does. Set NP_PARALLEL_STARTS to force the
-            // old concurrent portfolio (shorter wall, but each start is weaker -> less reliable here).
-            const bool parallel_starts = (std::getenv("NP_PARALLEL_STARTS") != nullptr);
-            if (!parallel_starts) {
-                g_n_workers = preview ? 4u : 0u;   // full strength per start (0 => ~75% cores)
-                if (const char* e = std::getenv("NP_STARTS_WORKERS")) { int w = std::atoi(e); if (w > 0) g_n_workers = (unsigned)w; }
-                for (int s = 0; s < n_starts && !g_cancel.load(); ++s) {
-                    uint64_t st_seed = seed + (uint64_t)s * 1009ull;
-                    Sheets r = greedy_fill(nest_parts, engine, sheet_w, sheet_h, budget, max_bins, holes_arg, st_seed, /*publish_live=*/true);
-                    int rn = r.n_sheets; double rw = r.widths.empty() ? 0.0 : r.widths.back();
-                    if (!have || score(r) < score(res)) { res = std::move(r); have = true; }
-                    std::fprintf(stderr, "[np] multistart %d/%d seed=%llu -> %d sheet(s) w=%.1f (best so far=%d)\n",
-                                 s + 1, n_starts, (unsigned long long)st_seed, rn, rw, res.n_sheets);
-                    // stop early when "done enough": all parts on one sheet (max-fill) or a single sheet (min-sheets)
-                    if (fit_mode == 1 ? (res.placements.size() >= n_to_place) : (res.n_sheets <= 1)) break;
-                }
-            } else {
-                // ---- concurrent portfolio: faster wall, weaker per start. Early-exits per wave. ----
-                unsigned hw = std::thread::hardware_concurrency(); if (hw == 0) hw = 4;
-                unsigned cores75 = (hw * 3) / 4; if (cores75 < 1) cores75 = 1;
-                int conc = (int)std::min<unsigned>((unsigned)n_starts, cores75);
-                if (!preview) { g_n_workers = cores75 / (unsigned)conc; if (g_n_workers < 1) g_n_workers = 1; }
-                if (const char* e = std::getenv("NP_STARTS_WORKERS")) {
-                    int w = std::atoi(e);
-                    if (w > 0) { g_n_workers = (unsigned)w; conc = (int)std::min<unsigned>((unsigned)n_starts, std::max(1u, cores75 / g_n_workers)); }
-                }
-                std::vector<Sheets> results((size_t)n_starts);
-                std::vector<char> done((size_t)n_starts, 0);
-                for (int base = 0; base < n_starts && !g_cancel.load(); base += conc) {
-                    int hi = std::min(n_starts, base + conc);
-                    std::vector<std::thread> ths;
-                    for (int s = base; s < hi; ++s) {
-                        uint64_t st_seed = seed + (uint64_t)s * 1009ull;
-                        bool pub = (s == 0);   // only the first start streams the live preview
-                        ths.emplace_back([&, s, st_seed, pub]() {
-                            results[(size_t)s] = greedy_fill(nest_parts, engine, sheet_w, sheet_h, budget, max_bins, holes_arg, st_seed, pub);
-                            done[(size_t)s] = 1;
-                        });
-                    }
-                    for (auto& t : ths) t.join();
-                    for (int s = base; s < hi; ++s) {           // fold in this wave, then early-exit on one sheet
-                        if (!done[(size_t)s]) continue;
-                        if (!have || score(results[(size_t)s]) < score(res)) { res = results[(size_t)s]; have = true; }
-                    }
-                    if (have && (fit_mode == 1 ? (res.placements.size() >= n_to_place) : (res.n_sheets <= 1))) break;
-                }
-            }
-        }
 
-        // If the nest list was REDUCED (oversized parts set aside and/or holes-first deferrals), res.placements
-        // color_ids index parts_reduced -> remap them back to full part indices. (Oversized parts simply stay
-        // unplaced; the host lays them outside.)
-        if (reduced) {
-            for (auto& pl : res.placements)
-                if ((usize)pl.color_id < hf_keep.size()) pl.color_id = (usize)hf_keep[(size_t)pl.color_id];
-        }
-        // HOLES-FIRST: re-add each deferred small INSIDE its now-placed host:
-        // small_sheet_pose = host_pose o rel (rel applied first, then the host transform).
-        if (g_holes_first) {
-            for (const auto& pr : hf_pairs) {
-                int hsheet = -1; RigidTransform hT;
-                for (const auto& pl : res.placements)
-                    if ((int)pl.color_id == pr.host) { hsheet = pl.sheet; hT = pl.d_transf; break; }
-                if (hsheet < 0) continue;     // host unplaced -> leave the small unplaced (host shows it outside)
-                RigidTransform sd = pr.rel.compose().transform(hT.compose()).decompose();
-                SheetPlacement sp; sp.color_id = (usize)pr.small; sp.sheet = hsheet; sp.d_transf = sd;
-                sp.verts = parts[(size_t)pr.small].first.collision_shape->transform_clone(sd.compose()).vertices;
-                res.placements.push_back(std::move(sp));
+        // SCORE a FINALISED nest by the TRUE objective (recomputed from placements, since consolidation does
+        // not refresh counts/widths): fewest UNPLACED, then fewest USED sheets, then the fullest last sheet
+        // (smallest max-x on it). Lower = better. fit_mode 1 (one-sheet max-fill) instead maximises parts
+        // placed. The candidate loop keeps the best by this, so more attempts can only hold or improve it.
+        auto score_nest = [&](const Sheets& r) -> double {
+            int ns = 0; long placed = 0, unplaced = 0; int last = -1;
+            for (const auto& pl : r.placements) {
+                if (pl.sheet < 0) { unplaced++; continue; }
+                placed++; if (pl.sheet + 1 > ns) ns = pl.sheet + 1; if (pl.sheet > last) last = pl.sheet;
             }
-        }
+            f32 lastw = 0.0f;
+            for (const auto& pl : r.placements) {
+                if (pl.sheet != last || (usize)pl.color_id >= parts.size()) continue;
+                f32 xm = parts[pl.color_id].first.collision_shape->transform_clone(pl.d_transf.compose()).bbox.x_max;
+                if (xm > lastw) lastw = xm;
+            }
+            if (fit_mode == 1) {
+                long overflow = (long)n_to_place - placed; if (overflow < 0) overflow = 0;
+                return (double)overflow * 1e9 + (double)lastw;
+            }
+            return (double)unplaced * 1e15 + (double)ns * 1e9 + (double)lastw;
+        };
 
-        // FILL-HOLES: actively pull smaller parts into larger parts' cavities (the relaxation only does
-        // so under width pressure). Verified collision-free moves only — cannot create overlaps.
-        // (Skipped under holes-first: the pre-pairing above already seated the smalls in their holes.)
-        if (fill_holes && !g_holes_first) fill_cavities(res, parts, part_holes_centered);
-        // CONSOLIDATE + GAP-FILL, ITERATED. The gap-fill can only seat a part into space that is CLEAN
-        // (contiguous, slid bottom-left) at the moment it runs. But each pass interacts: recompacting the
-        // sheets opens fresh full-height gaps (esp. between irregular/leaning parts that settle apart), and
-        // every part the fill pulls forward shifts its target sheet so the NEXT recompact opens yet another
-        // gap. A single recompact->fill therefore leaves "obvious" gaps unfilled — the clean column only
-        // appears on the settle AFTER the fill that created it. So loop: recompact -> normalize -> fill,
-        // until a round pulls nothing forward (bounded). All three are verified-moves-only (slide toward the
-        // origin / rigid group translation / wholly-in-bounds collision-checked placement), so iterating can
-        // only tighten and fill, never overlap. Compact = Off skips recompact/normalize (baseline preserved).
-        for (int round = 0; round < 6; ++round) {
-            recompact_sheets(res, parts, holes_arg, sheet_w, sheet_h);
-            normalize_sheets_to_bottom_left(res, parts, holes_arg, sheet_w, sheet_h);
-            if (fill_sheet_gaps(res, parts, holes_arg, sheet_w, sheet_h) == 0) break;  // converged
+        // BUDGET -> CANDIDATE ATTEMPTS (keep the best CONSOLIDATED). A single relaxation attempt plateaus
+        // (no-improvement early-stop) well before a large iteration budget is spent; driving it deeper only
+        // chases narrower STRIP WIDTH, which is NOT the true objective and can cut/consolidate WORSE (the
+        // "higher iterations can hurt" effect). So cap each attempt at a "deep enough" budget and spend the
+        // rest of the Iterations budget on MORE attempts: each is fully finalised (consolidated) and scored,
+        // and we keep the best. Each new attempt warm-restarts sheet 0 from the BEST attempt's sheet-0 strip
+        // (deepen the known-good basin) with a fresh seed for diversity. Monotone in budget: more Iterations
+        // -> more attempts -> never worse. NP_CAND_CAP overrides the per-attempt cap (iteration mode only).
+        double cand_cap = 1000.0;   // ~1000-iter base layouts reduce to the optimum most reliably (empirical)
+        if (const char* e = std::getenv("NP_CAND_CAP")) { double v = std::atof(e); if (v > 0) cand_cap = v; }
+        int max_cand = 4;           // bound the attempts (each gets fully reduced); env-tunable
+        if (const char* e = std::getenv("NP_CANDS")) { int v = std::atoi(e); if (v > 0) max_cand = v; }
+        int n_cand = 1;
+        if (g_iter_mode && budget > 0) n_cand = (int)std::llround(budget / cand_cap);
+        if (n_cand < 1) n_cand = 1;
+        if (n_cand < n_starts) n_cand = n_starts;     // Starts still raises the attempt count
+        if (n_cand > max_cand) n_cand = max_cand;     // ...but cap it (each candidate is fully reduced)
+        // CAP per-candidate depth at cand_cap: a candidate past its convergence point doesn't pack better and
+        // actually relaxes into LESS-reducible layouts (deeper strip-width chase). So extra Iterations buy
+        // DIVERSITY (more candidates), never DEPTH. Beyond max_cand x cand_cap the extra budget is ignored —
+        // honest diminishing returns, not wasted compute. (This is what makes high iter counts stop regressing.)
+        double per_cand = std::min(budget / (double)n_cand, cand_cap);
+
+        g_n_workers = preview ? 4u : 0u;              // full strength per attempt (0 => ~75% cores)
+        if (const char* e = std::getenv("NP_STARTS_WORKERS")) { int w = std::atoi(e); if (w > 0) g_n_workers = (unsigned)w; }
+
+        // Area lower bound on sheet count: no packing uses fewer than ceil(total_part_area / sheet_area).
+        auto lb_of = [&](const Sheets& r) -> int {
+            f32 a = 0.0f;
+            for (const auto& pl : r.placements)
+                if (pl.sheet >= 0 && (usize)pl.color_id < parts.size()) a += parts[(usize)pl.color_id].first.collision_shape->area;
+            int lb = (int)std::ceil((double)a / (double)(sheet_w * sheet_h)); return lb < 1 ? 1 : lb;
+        };
+        // GLOBAL SHEET REDUCTION on one finalized nest: empty the sparsest sheet by re-relaxing target sheets
+        // together with its parts (target parts SHUFFLE aside to absorb them). Adaptive re-pack budget (cheap
+        // start, escalate ×1.8 on failure up to rb_max, reset on success), seed-retry, stop at the lower bound.
+        bool do_reduce = (fit_mode == 0);
+        if (const char* e = std::getenv("NP_REDUCE")) do_reduce = do_reduce && (std::atoi(e) != 0);
+        auto reduce_nest = [&](Sheets& r) {
+            if (!do_reduce) return;
+            double rb_base = 1000.0, rb_max = 5000.0;
+            if (const char* e = std::getenv("NP_REDUCE_BUDGET")) { double v = std::atof(e); if (v > 0) rb_base = v; }
+            if (const char* e = std::getenv("NP_REDUCE_BUDGET_MAX")) { double v = std::atof(e); if (v > 0) rb_max = v; }
+            int call_cap = 50;
+            if (const char* e = std::getenv("NP_REDUCE_CALLS")) { int v = std::atoi(e); if (v > 0) call_cap = v; }
+            int lb = lb_of(r), calls_left = call_cap, fails = 0; double rb = rb_base; uint64_t rseed = seed;
+            while (r.n_sheets > lb && fails < 5 && calls_left > 0 && !g_cancel.load()) {
+                int before = r.n_sheets;
+                if (reduce_sheets(r, parts, engine, holes_arg, sheet_w, sheet_h, rb, rseed, calls_left) && r.n_sheets < before) {
+                    fails = 0; rb = rb_base;
+                    for (int round = 0; round < 4; ++round) {
+                        recompact_sheets(r, parts, holes_arg, sheet_w, sheet_h);
+                        normalize_sheets_to_bottom_left(r, parts, holes_arg, sheet_w, sheet_h);
+                        if (fill_sheet_gaps(r, parts, holes_arg, sheet_w, sheet_h) == 0) break;
+                    }
+                } else { fails++; rb = std::min(rb * 1.8, rb_max); }
+                rseed += 0x9E3779B97F4A7C15ull;
+            }
+            recompact_sheets(r, parts, holes_arg, sheet_w, sheet_h);
+            normalize_sheets_to_bottom_left(r, parts, holes_arg, sheet_w, sheet_h);
+        };
+
+        Sheets res; bool have = false; double best_sc = 0.0;
+        StripSolution warm; bool have_warm = false;   // the BEST attempt's sheet-0 strip, carried forward
+        for (int c = 0; c < n_cand && !g_cancel.load(); ++c) {
+            uint64_t st_seed = seed + (uint64_t)c * 1009ull;
+            StripSolution s0;
+            Sheets raw = greedy_fill(nest_parts, engine, sheet_w, sheet_h, per_cand, max_bins, holes_arg,
+                                     st_seed, /*publish_live=*/true, have_warm ? &warm : nullptr, &s0);
+            Sheets fin = finalize(std::move(raw));
+            reduce_nest(fin);                          // shuffle toward the lower bound (per candidate)
+            double sc = score_nest(fin);
+            int fin_sheets = fin.n_sheets;
+            if (!have || sc < best_sc) { best_sc = sc; res = std::move(fin); have = true; warm = std::move(s0); have_warm = true; }
+            std::fprintf(stderr, "[np] attempt %d/%d seed=%llu -> %d sheet(s) (best=%d)\n",
+                         c + 1, n_cand, (unsigned long long)st_seed, fin_sheets, res.n_sheets);
+            long placed_best = 0; for (const auto& pl : res.placements) if (pl.sheet >= 0) placed_best++;
+            // stop as soon as we reach the optimum: lower-bound sheets (min-sheets) or all parts placed (max-fill)
+            if (fit_mode == 1 ? (placed_best >= (long)n_to_place) : (res.n_sheets <= lb_of(res))) break;
         }
-        // DROP INVALID: a part that doesn't actually fit (out of bounds / in a hole) is demoted to unplaced
-        // (host shows it OUTSIDE the sheets) instead of wasting a fresh sheet on it.
-        drop_invalid_placements(res, parts, holes_arg, sheet_w, sheet_h);
-        // FINAL CONSOLIDATE: settle the last parts the gap-fill pulled in (dropped at a grid position, not
-        // necessarily in contact), then re-pin each sheet's group to (0,0). Compact-only.
-        recompact_sheets(res, parts, holes_arg, sheet_w, sheet_h);
-        normalize_sheets_to_bottom_left(res, parts, holes_arg, sheet_w, sheet_h);
 
         for (const auto& pl : res.placements) {
             usize ci = pl.color_id;            // solver part index

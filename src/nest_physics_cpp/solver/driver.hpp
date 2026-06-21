@@ -128,11 +128,14 @@ struct StripResult {
 // layout back as optimize()'s initial_solution, resuming the width shrink from the plateau instead
 // of cold-rebuilding. Different seed per pass for basin diversity. Stops early once width<=limit.
 // `holes` (optional) are forbidden interior regions in container coords [0,perp_limit]x[0,height].
+// `ext_init` (optional): warm-restart pass 0 from this external layout (e.g. the best candidate's strip
+// from a previous attempt) instead of cold-building, to deepen a known-good basin across attempts.
 inline StripResult run_strip(const std::vector<std::pair<Part, usize>>& items_master,
                              const CollisionConfig& collision_cfg, f32 fixed_height, f32 perp_limit,
                              double budget, uint64_t seed, int n_passes = 1,
                              const std::vector<Polygon>* holes = nullptr,
-                             SolutionListener* ext_listener = nullptr) {
+                             SolutionListener* ext_listener = nullptr,
+                             const StripSolution* ext_init = nullptr) {
     std::vector<std::pair<Part, usize>> parts = items_master;
     f32 total_area = 0.0f;
     for (auto& pr : parts) total_area += pr.first.area() * (f32)pr.second;
@@ -154,8 +157,14 @@ inline StripResult run_strip(const std::vector<std::pair<Part, usize>>& items_ma
     bool have = false;
     for (int pass = 0; pass < n_passes; ++pass) {
         SolverConfig cfg = default_solver_config();
-        cfg.expl_cfg.time_limit_secs = per * 0.8;
-        cfg.cmpr_cfg.time_limit_secs = per * 0.2;
+        // Budget split: exploration (reach feasibility) vs COMPRESSION (shrink the strip -> raise density ->
+        // fuller sheets). Compression is the density lever; the default gives it 20%. NP_CMPR_SHARE raises
+        // its share to pack harder (clamped 0.05..0.9). Too high starves exploration -> may not place all
+        // parts feasibly, so sweep it (e.g. 0.4) rather than maxing it.
+        f32 cmpr_share = 0.2f;
+        if (const char* e = std::getenv("NP_CMPR_SHARE")) { f32 v = (f32)std::atof(e); if (v > 0.05f && v < 0.9f) cmpr_share = v; }
+        cfg.expl_cfg.time_limit_secs = per * (double)(1.0f - cmpr_share);
+        cfg.cmpr_cfg.time_limit_secs = per * (double)cmpr_share;
         cfg.expl_cfg.max_conseq_failed_attempts = std::nullopt; // run to the clock
         // Use more of the 24-core machine: best-of-N workers run in parallel (WorkerPool), so a
         // larger N gives better moves per iteration at ~the same wall-time => faster convergence.
@@ -163,7 +172,8 @@ inline StripResult run_strip(const std::vector<std::pair<Part, usize>>& items_ma
         cfg.expl_cfg.separator_config.n_workers = nw;
         cfg.cmpr_cfg.separator_config.n_workers = nw;
         Rng rng(seed + (uint64_t)pass);
-        const StripSolution* init = have ? &best : nullptr; // warm-restart: deepen the best basin
+        // warm-restart: pass 0 from the external best (if given), later passes from this run's best basin
+        const StripSolution* init = have ? &best : ext_init;
         StripSolution sol = optimize(inst, rng, listener, term, cfg.expl_cfg, cfg.cmpr_cfg, init);
         if (!have || sol.strip_width() < best.strip_width()) { best = sol; have = true; }
         if (best.strip_width() <= perp_limit) break; // already fits one sheet -> stop early
@@ -412,10 +422,15 @@ inline void compact_left(Layout& live, f32 sheet_w, f32 sheet_h, const std::vect
     }
 }
 
+// `warm_sheet0` (optional): warm-restart sheet 0's strip pack from this layout (the best attempt's sheet 0
+// from a previous candidate). `out_sheet0` (optional): receives THIS run's sheet-0 strip solution so the
+// caller can carry the best one forward. Sheet 0 holds the full part set every attempt, so its strip is a
+// valid warm start across attempts; later sheets pack only the per-attempt spill, so they always cold-start.
 inline Sheets greedy_fill(const std::vector<std::pair<Part, usize>>& parts, const CollisionConfig& engine,
                           f32 sheet_w, f32 sheet_h, double total_budget, int max_bins = 6,
                           const std::vector<std::vector<Polygon>>& per_sheet_holes = {},
-                          uint64_t base_seed = 100, bool publish_live = true) {
+                          uint64_t base_seed = 100, bool publish_live = true,
+                          const StripSolution* warm_sheet0 = nullptr, StripSolution* out_sheet0 = nullptr) {
     Sheets out;
     std::vector<usize> remaining;
     for (usize i = 0; i < parts.size(); ++i) remaining.push_back(i);
@@ -444,7 +459,9 @@ inline Sheets greedy_fill(const std::vector<std::pair<Part, usize>>& parts, cons
             g_live.sub2glob = remaining; g_live.sheet_base = sheet;
             g_live.sheet_w = sheet_w; g_live.max_bins = max_bins;
         }
-        StripResult R = run_strip(sub, engine, sheet_h, sheet_w, b, base_seed + (uint64_t)sheet * 7, passes, holes, listener);
+        const StripSolution* sheet_init = (sheet == 0) ? warm_sheet0 : nullptr;   // warm-restart sheet 0 only
+        StripResult R = run_strip(sub, engine, sheet_h, sheet_w, b, base_seed + (uint64_t)sheet * 7, passes, holes, listener, sheet_init);
+        if (sheet == 0 && out_sheet0) *out_sheet0 = R.sol;   // carry this attempt's sheet-0 strip to the caller
         Layout live = Layout::from_snapshot(R.sol.layout_snapshot);
 
         // CANCELLED (host pressed ESC): freeze the current strip as-is. Emit EVERY remaining part at its
