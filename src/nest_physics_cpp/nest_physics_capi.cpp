@@ -970,8 +970,8 @@ extern "C" NP_EXPORT int np_nest(
         // -> more attempts -> never worse. NP_CAND_CAP overrides the per-attempt cap (iteration mode only).
         double cand_cap = 1000.0;   // ~1000-iter base layouts reduce to the optimum most reliably (empirical)
         if (const char* e = std::getenv("NP_CAND_CAP")) { double v = std::atof(e); if (v > 0) cand_cap = v; }
-        int max_cand = 4;           // bound the attempts (each gets fully reduced); env-tunable
-        if (const char* e = std::getenv("NP_CANDS")) { int v = std::atoi(e); if (v > 0) max_cand = v; }
+        int max_cand = P.n_candidates > 0 ? P.n_candidates : 4;   // host "Candidates" option (each gets fully reduced)
+        if (const char* e = std::getenv("NP_CANDS")) { int v = std::atoi(e); if (v > 0) max_cand = v; }  // env overrides
         int n_cand = 1;
         if (g_iter_mode && budget > 0) n_cand = (int)std::llround(budget / cand_cap);
         if (n_cand < 1) n_cand = 1;

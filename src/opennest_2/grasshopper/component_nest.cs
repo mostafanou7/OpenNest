@@ -344,6 +344,7 @@ namespace opennest_2
                 int partHolesMode = 1; int poles = 48; int compactMode = 1; int fitMode = 0;   // compact: 0=Off 1=Bottom-Left 2=Multi; fit 0 = all parts / fewest sheets (default)
                 int orderMode = 1; int orderSeed = 100;   // order: 0=Input 1=LargestFirst 2=SmallestFirst 3=LongestFirst 4=WidestFirst 5=Random (Random uses Seed)
                 int wiggleMode = 0;   // wiggle: 0=Off (lock rotation to the discrete 'Rotations' set, no off-axis drift) 1=On (free continuous rotation, legacy)
+                int candidates = 4;   // fewest-sheets mode: max diverse solve attempts to keep the best of
                 foreach (var ln in parameters_text)
                 {
                     string t = (ln ?? "").Trim();
@@ -352,6 +353,7 @@ namespace opennest_2
                     if (t.StartsWith("element_holes", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int em)) partHolesMode = em;
                     else if (t.StartsWith("poles", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int pv)) poles = pv;
                     else if (t.StartsWith("compact", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int cv)) compactMode = cv;
+                    else if (t.StartsWith("candidates", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int nc)) candidates = nc;
                     else if (t.StartsWith("order", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int ov)) orderMode = ov;
                     else if (t.StartsWith("seed", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int sv)) orderSeed = sv;
                     else if (t.StartsWith("fit", StringComparison.OrdinalIgnoreCase) && int.TryParse(tk[tk.Length - 1], out int fm)) fitMode = fm;
@@ -366,7 +368,7 @@ namespace opennest_2
                 // sheet ids, borders, geometry) is keyed back to the ORIGINAL input order — so the result is
                 // identical-order to Order=Input and the Transforms output still matches the input geometry.
                 NpRun pending = new NpRun();
-                try { pending.Flatten(nest_sheets, nest_geo_dup, parameters, max_iterations, partHolesMode, poles, compactMode, fitMode, orderMode, orderSeed, wiggleMode); }
+                try { pending.Flatten(nest_sheets, nest_geo_dup, parameters, max_iterations, partHolesMode, poles, compactMode, fitMode, orderMode, orderSeed, wiggleMode, candidates); }
                 catch (Exception ex) { Rhino.RhinoApp.WriteLine(ex.ToString()); ReleaseEngine(); this.Message = "input error"; return; }
                 if (!pending.Ready) { ReleaseEngine(); this.Message = "no geometry / sheet"; return; }
 
@@ -763,7 +765,7 @@ namespace opennest_2
         public void Flatten(nest_rhino_lib.nest_sheets nest_sheets, nest_rhino_lib.nest_geo nest_geo,
                             List<double> parameters, int max_iterations, int partHolesMode = 1,
                             int poles = 0, int compactMode = 1, int fitMode = 0,
-                            int orderMode = 0, int orderSeed = 0, int wiggleMode = 0)
+                            int orderMode = 0, int orderSeed = 0, int wiggleMode = 0, int candidates = 4)
         {
             int nGroups = nest_geo.boundary_sorted.Count;
 
@@ -909,6 +911,7 @@ namespace opennest_2
             // zero regression). Every other mode tells the solver to PRESERVE the order we fed parts in (visit
             // order above), so Input / Smallest / Longest / Widest / Random actually take effect.
             np.part_order = (orderMode == 1) ? 0 : 1;
+            np.n_candidates = candidates > 0 ? candidates : 4;   // fewest-sheets: max diverse attempts to keep best of
 
             int F = flatGroup.Count;
             double[] out_tx = new double[F == 0 ? 1 : F];

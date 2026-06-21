@@ -34,6 +34,9 @@ typedef struct NpParams {
     int       part_order;          // 0 = solver picks order (internal largest-first; the proven default);
                                    //     1 = PRESERVE the host's part feed order (host drives the "Order" option:
                                    //     Input / Smallest / Longest / Widest / Random). Outputs stay in input order.
+    int       n_candidates;        // fewest-sheets mode: MAX diverse solve attempts to keep the best of (each is
+                                   //     fully consolidated + sheet-reduced, with early-exit at the area lower
+                                   //     bound). Higher = more robust toward the optimum, slower. 0 -> default 4.
 } NpParams;
 
 // Nest `part_count` polygons onto `sheet_count` fixed sheets (sheet 0's bbox sets the W x H used for
